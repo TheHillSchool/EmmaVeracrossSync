@@ -1,0 +1,133 @@
+# Emma <-> Veracross sync configuration.
+#
+# Copy to config.yaml and fill in. config.yaml holds LIVE CREDENTIALS:
+# it is gitignored, and on the Windows host its NTFS permissions should be
+# restricted to the service account that runs the scheduled task.
+#
+#   macOS:    cp config.example.yaml config.yaml
+#   Windows:  copy config.example.yaml config.yaml
+
+veracross:
+  school_route: ''
+  client_id: ""
+  client_secret: ""
+
+  # Endpoints. Override only if Veracross tells you to.
+  token_url: https://accounts.veracross.com
+  api_base: https://api.veracross.com
+  api_version: v3
+
+  # Default page size for every population below. Veracross paginates through
+  # the X-Page-Number / X-Page-Size request headers and rejects unknown query
+  # parameters with a 400 — never put page/page_size in `params`.
+  page_size: 100
+
+  # Safety stop, in pages, applied to any population that does not set its own
+  # max_pages. Hitting it is logged as an error, never a silent truncation.
+  max_pages: 500
+
+  # Scopes are derived from the enabled populations below, so the two cannot
+  # drift apart. Anything listed here is requested in addition — this is where
+  # the phase 2 write scope for opt-out writeback will go.
+  extra_scopes: []
+
+  # The populations this integration reads. `scope` must match what is enabled
+  # on your Veracross OAuth application; `endpoint` is the path under
+  # /<school>/v3/. Set `enabled: false` to skip one without deleting it.
+  populations:
+
+    students:
+      endpoint: students
+      scope: students:list
+      # role=1 is current students. Without it the endpoint is far broader.
+      params:
+        role: 1
+      enabled: true
+
+    parents:
+      endpoint: parents
+      scope: parents:list
+      params: {}
+      enabled: true
+
+    # Account-wide: one row per person with flat home/mobile/business fields,
+    # joined to the other populations on the person id. Deliberately NOT
+    # narrowed by role, because this integration needs contact rows for
+    # students, parents and alumni alike — which also makes it the largest
+    # population by far, hence the raised ceiling.
+    contact_info:
+      endpoint: contact_info
+      scope: contact_info:list
+      params: {}
+      max_pages: 2000
+      enabled: true
+
+    alumni:
+      endpoint: alumni/demographics
+      scope: alumni.demographics:list
+      params: {}
+      enabled: true
+
+    # Household records, the mailing-address grouping that parents and
+    # students hang off. Joined to the other populations on the household id.
+    households:
+      endpoint: households
+      scope: households:list
+      params: {}
+      enabled: true
+
+emma:
+  # From Emma: Audience > Account Settings > API keys.
+  account_id: ""
+  public_key: ""
+  private_key: ""
+
+  api_base: https://api.e2ma.net
+  # Emma pages with start/end offsets and caps a page at 500.
+  page_size: 500
+
+  # The group `push` writes into -- Emma's member_group_id, not the display
+  # name. 44554051 is the "Test Group" used to verify the pipeline.
+  group_id: ''
+
+  # Emma keys members on email address: it is the primary key of the member
+  # record, not an attribute of it. A Veracross person with no email cannot
+  # become an Emma member at all, and those records are skipped and counted.
+  email_field: email_1
+
+  # Veracross field -> Emma field shortcut_name. Emma's import addresses
+  # fields by shortcut_name, not display_name or field_id, and `push`
+  # verifies every name here exists in the account before sending anything.
+  field_map:
+    first_name: first_name
+    last_name: last_name
+
+  # SAFETY VALVE for testing against the live account. When set, every address
+  # is rewritten through this pattern before it reaches Emma, so no real
+  # student can be added or mailed. Supports {local}, {domain} and {id}.
+  # Plus-addressing lands every test member in one real inbox:
+  #   email_override: "tquimby+vc{id}@thehill.org"
+  # Leave empty to send real Veracross addresses to Emma.
+  email_override: ""
+
+  # When true, an import adds new members but updates nothing that already
+  # exists in Emma.
+  add_only: false
+
+paths:
+  # Relative paths resolve against the project directory, not the working
+  # directory — Windows Task Scheduler sets an arbitrary CWD.
+  # Windows example: C:/Apps/EmmaVeracrossSync/logs
+  log_dir: logs
+  # Where --snapshot writes raw JSON pulls. This is student and parent PII on
+  # disk: keep it off any synced or backed-up location.
+  data_dir: data
+
+options:
+  # While true, no write is ever sent to either platform.
+  dry_run: true
+  log_level: INFO
+  environment: development
+  request_timeout: 30
+  max_attempts: 5
+  backoff_base_seconds: 1.0

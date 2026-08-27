@@ -1,0 +1,30 @@
+# --- Secrets: never commit these ---
+config.yaml
+config.local.yaml
+.env
+*.pem
+*.key
+
+# --- Runtime output: contains student and parent PII ---
+data/
+logs/
+*.log
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# --- Editors / OS ---
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
