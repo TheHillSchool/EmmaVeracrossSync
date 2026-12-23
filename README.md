@@ -20,6 +20,7 @@ EmmaVeracrossSync/
 ├── config.py             YAML loading and validation
 ├── discovery.py          Profiles raw records into a field map
 ├── mapping.py            Veracross records -> Emma member payloads
+├── roles.py              Role precedence and filtering
 ├── logging_setup.py      Rotating logs + secret redaction
 ├── clients/
 │   ├── base.py           Shared session, retries, timeouts, error types
@@ -86,6 +87,7 @@ the phase 2 write scope will go.
 | `students` | `students` | `students:list` |
 | `parents` | `parents` | `parents:list` |
 | `contact_info` | `contact_info` | `contact_info:list` |
+| `staff_faculty` | `staff_faculty` | `staff_faculty:list` |
 | `alumni` | `alumni/demographics` | `alumni.demographics:list` |
 | `households` | `households` | `households:list` |
 
@@ -136,52 +138,156 @@ example per field, still masked (`s***@***.org`, `T***  (len 4)`).
 gitignored and files are written owner-only where the filesystem supports it.
 Keep that directory off any synced or backed-up location.
 
+To trace one person end to end — the raw Veracross record, the roles parsed
+from it, and the exact payload Emma receives or why it was dropped:
+
+```bash
+.venv/bin/python main.py push --explain aagnew@thehill.org
+```
+
 Useful flags on both `discover` and `fetch`: `--population NAME` (repeatable) and
 `--limit-pages N` for a quick sample against live data.
 
-### `push` — map a population into an Emma group
+### `push` — map populations into Emma
 
 ```bash
-.venv/bin/python main.py push --limit 10
-.venv/bin/python main.py push --limit 10 --commit
+.venv/bin/python main.py push
+.venv/bin/python main.py push --commit
+.venv/bin/python main.py push --population staff_faculty --limit 20
 ```
+
+Pushes every enabled population that carries a **role rule**, merged into one
+set of Emma members. Populations without a role rule (`contact_info`, `alumni`,
+`households`) are readable by `fetch` and `discover` but never pushed.
 
 **Emma keys members on email address.** It is the primary key of the member
 record, not an attribute of it, so a Veracross person with no email cannot
-become an Emma member at all — first and last name alone are not enough. Those
-records are skipped and counted, never silently dropped.
+become an Emma member at all. Those records are skipped and counted.
 
 Without `--commit` the run previews only, regardless of `options.dry_run`. The
-preview is legible by default because it is the sanity check before sending;
-pass `--mask` when screen-sharing.
+preview is legible by default; pass `--mask` when screen-sharing.
 
-Everything that can be validated is checked before the single irreversible
-write:
+#### Roles
+
+Each pushed population declares how its Role is decided:
+
+| Population | Rule | Result |
+|---|---|---|
+| `students` | `emma_role: Student` | Every record is a Student |
+| `parents` | `role_priority: [Parent]` | Current families only |
+| `staff_faculty` | `role_priority: [Faculty, Staff, Coach, Staff-Other, Staff-Anc]` | Highest match wins; anyone holding none is filtered out |
+
+`role_priority` does two jobs: it picks one role when a person holds several,
+and it excludes records holding none of them. Matching is exact once case and
+punctuation are normalized — `Parent` matches `Parent`, never `Prnt of Alum`.
+
+That exactness is the entire parents filter. The endpoint returns three labels
+— `Parent` for a current family, `Prnt of Alum` and `Prnt of Frmr Stud` for
+families whose children have left — and requiring `Parent` drops the other two
+on its own.
+
+> **`role_exclude` is deliberately not used here.** It disqualifies a record
+> outright and *beats* `role_priority`, matching as a substring. Applied to
+> parents it also dropped every current family that happened to have a
+> graduated child, since those carry **both** `Parent` and a qualifier —
+> about 130 people. Holding a qualifier is not disqualifying; holding `Parent`
+> is what qualifies. The mechanism is still available for a role that must veto
+> a record whatever else it holds.
+
+Every push prints the role labels it actually saw in Veracross
+(`roles present in Veracross: Parent=6, Prnt of Alum=2, ...`), so a filter that
+matches everything or nothing is visible rather than silent. Matching ignores case, spaces,
+hyphens and underscores, so `Staff-Anc`, `staff anc` and `STAFF_ANC` are the
+same role, and the spelling written to Emma is always the one in the config.
+Coded integers are resolved through the response's `value_lists`.
+
+Veracross returns this tenant's `roles` as **one delimited string**
+(`"Faculty, Coach"`), not a JSON list, so labels are split on `,`, `;` and `|`
+before matching. Both shapes are supported.
+
+Normalizing handles punctuation, not abbreviation. Veracross returns
+**`Staff-Oth`** where the role is called Staff-Other, and those differ by more
+than spacing, so `role_aliases` spells the connection out:
+
+```yaml
+role_priority: [Faculty, Staff, Coach, Staff-Other, Staff-Anc]
+role_aliases:
+  Staff-Other: [Staff-Oth]
+```
+
+The alias is what matches; the `role_priority` entry is what Emma stores.
+Matching by prefix instead would be worse — `Staff` is a prefix of
+`Staff-Other`. An alias key that is not already in `role_priority` is a config
+error, because a typo there would silently match nobody, which is the exact
+failure aliases exist to prevent.
+
+#### One person, one member
+
+Employees are pulled **before** parents, so a faculty member who is also a
+parent is pushed once under their employee role and their parent row is
+dropped. That ordering is enforced in code, not by the order of keys in the
+config.
+
+Duplicates are matched on **Veracross person id as well as email**, so the rule
+still holds when the same person carries a work address on the employee record
+and a personal one on the parent record — email alone would make them two
+members. Every drop is reported with the population that claimed the person
+first.
+
+#### Groups
+
+`emma.group_id` is optional. Left empty, members are added to the account with
+no group, and you segment on the Role field. Set it (or pass `--group-id`) to
+also add everyone to one group; `--group-id 0` forces no group.
+
+#### Field maps per population
+
+`emma.field_map` is shared by every pushed population, and a population may
+override it with its own `field_map`. Endpoints do not always name fields the
+same way, and a map pointing at a name an endpoint does not use produces
+members that import carrying **nothing but their email address** — which looks
+like a contact with no information attached.
+
+`push` guards against this: if every mapped field (other than the email echo,
+which is populated by construction) is empty on every member of a population,
+it reports the mismatch and refuses to commit. A single always-empty field is
+treated as ordinary sparse data, not a mismatch. Override with
+`--allow-empty-fields` if you really mean it.
+
+To find an endpoint's real field names:
+
+```bash
+.venv/bin/python main.py discover --population staff_faculty --limit-pages 1
+```
+
+#### Preflight
+
+Everything that can be validated is checked before the first write:
 
 | Preflight | Failure |
 |---|---|
-| Emma group exists | exit 1, nothing sent |
-| Every `field_map` target exists in the account | exit 2, lists the valid `shortcut_name` values |
-| Records without an email | skipped and reported |
-| Records sharing an address | collapsed, first kept |
+| Group exists, when one is configured | exit 1, nothing sent |
+| Every mapped Emma field exists | exit 2, lists the valid `shortcut_name` values |
+| Any population fails to read | exit 1, nothing sent |
+| Records with no email | skipped and reported |
+| Records holding no configured role | filtered and reported |
+| Every mapped field empty for a population | exit 2, nothing sent |
 
-The import itself is asynchronous: Emma returns an `import_id`, and `push`
-polls until it completes, then reports adds/updates/errors and the group's new
-member count.
+Imports are sent in batches of `emma.import_batch_size` (default 1000) and each
+is polled to completion. If a later batch fails, the output says how many
+members earlier batches already sent.
 
 #### Testing against the live account safely
 
 `emma.email_override` rewrites every address before it reaches Emma, so no real
-student can be added or mailed:
+person can be added or mailed:
 
 ```yaml
 email_override: "tquimby+vc{id}@thehill.org"
 ```
 
-Plus-addressing lands every test member in one real inbox. Supports `{local}`,
-`{domain}` and `{id}`. **Keep `{id}` in the pattern** — without it every record
-maps to the same address and dedupe collapses them into a single member (there
-is a test pinning this).
+Supports `{local}`, `{domain}` and `{id}`. **Keep `{id}`** — without it every
+record maps to the same address and dedupe collapses them into a single member.
 
 ### Exit codes
 

@@ -41,6 +41,53 @@ class PopulationConfig:
     page_size: int = 100
     max_pages: int = 500
     enabled: bool = True
+    # --- push settings. A population is pushed to Emma only if it carries a
+    # --- role rule: either a literal emma_role, or a role_priority list.
+    emma_role: str = ""
+    """Literal Role value for every record, when the endpoint needs no filter."""
+    role_field: str = "roles"
+    """Record field holding the role list."""
+    role_exclude: Tuple[str, ...] = ()
+    """Roles that disqualify a record outright, matched as substrings. Beats
+    role_priority: a parent of an alumnus carries the plain Parent role
+    alongside the qualifier, so the qualifier is the only discriminator."""
+    role_priority: Tuple[str, ...] = ()
+    """Roles to accept, highest precedence first. A record holding none of
+    these is not pushed -- this is what excludes parents of alumni, who carry a
+    different role, from the parent push."""
+    role_aliases: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    """Other Veracross spellings that mean a role_priority entry. Veracross
+    abbreviates some role names ("Staff-Oth" for Staff-Other), and an
+    abbreviation cannot be matched by normalizing punctuation alone."""
+    field_map: Dict[str, str] = field(default_factory=dict)
+    """Overrides emma.field_map for this population only. Empty = use the
+    shared map."""
+
+    @property
+    def is_push_target(self) -> bool:
+        """True when this population has a role rule and so can be pushed."""
+        return bool(self.emma_role or self.role_priority)
+
+    def role_for(self, record: Dict[str, Any], value_lists: Dict[str, Any] | None = None):
+        """Return this record's Emma Role, or None if it does not qualify."""
+        from roles import is_excluded, resolve_role
+
+        if self.role_exclude and is_excluded(
+            record, self.role_field, self.role_exclude, value_lists
+        ):
+            return None
+        if self.role_priority:
+            return resolve_role(
+                record, self.role_field, self.role_priority, value_lists,
+                aliases=self.role_aliases,
+            )
+        return self.emma_role or None
+
+    def labels_for(self, record: Dict[str, Any], value_lists: Dict[str, Any] | None = None):
+        """Every role label on a record, for diagnostics."""
+        from roles import role_labels
+
+        return role_labels(record, self.role_field, value_lists)
 
 
 @dataclass(frozen=True)
@@ -103,8 +150,16 @@ class EmmaConfig:
     private_key: str
     api_base: str = "https://api.e2ma.net"
     page_size: int = 500
-    # Group that `push` writes into. Emma calls this member_group_id.
+    # Group that `push` adds members to, if any. Emma calls this
+    # member_group_id. 0 means no group: members are added to the account and
+    # segmented on the Role field instead.
     group_id: int = 0
+    # Emma field shortcut_name that receives the computed Role. Empty means
+    # Role is not written.
+    role_field: str = ""
+    # Members per import request. Emma accepts large imports, but splitting
+    # keeps one oversized request from failing a whole run.
+    import_batch_size: int = 1000
     # Veracross field supplying the Emma member email. Emma keys members on
     # email, so a record without one cannot become a member at all.
     email_field: str = "email_1"
@@ -177,10 +232,15 @@ KNOWN_KEYS = {
         "school_route", "client_id", "client_secret", "token_url", "api_base",
         "api_version", "page_size", "max_pages", "extra_scopes", "populations",
     ),
-    "population": ("endpoint", "scope", "params", "page_size", "max_pages", "enabled"),
+    "population": (
+        "endpoint", "scope", "params", "page_size", "max_pages", "enabled",
+        "emma_role", "role_field", "role_priority", "role_exclude",
+        "role_aliases", "field_map",
+    ),
     "emma": (
         "account_id", "public_key", "private_key", "api_base", "page_size",
         "group_id", "email_field", "field_map", "email_override", "add_only",
+        "role_field", "import_batch_size",
     ),
     "paths": ("log_dir", "data_dir"),
     "options": (
@@ -252,6 +312,67 @@ def _check_params(params: Dict[str, Any], where: str) -> None:
         )
 
 
+def _as_field_map(value: Any, where: str) -> Dict[str, str]:
+    """Parse a Veracross-field -> Emma-shortcut_name mapping."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError(
+            "Config value '{0}' must be a mapping of Veracross field to Emma "
+            "field shortcut_name.".format(where)
+        )
+    parsed: Dict[str, str] = {}
+    for vc_field, emma_field in value.items():
+        if not str(emma_field or "").strip():
+            raise ConfigError(
+                "Config value '{0}.{1}' has no Emma field name.".format(where, vc_field)
+            )
+        parsed[str(vc_field)] = str(emma_field).strip()
+    return parsed
+
+
+def _as_alias_map(
+    value: Any, where: str, priority: Tuple[str, ...]
+) -> Dict[str, Tuple[str, ...]]:
+    """Parse canonical-role -> other-spellings-that-mean-it.
+
+    An alias whose key is not in role_priority is rejected rather than ignored.
+    A typo there would otherwise do nothing visible, and the symptom -- a role
+    silently matching nobody -- is exactly what aliases exist to prevent.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError(
+            "Config value '{0}' must be a mapping of a role_priority entry to "
+            "the other Veracross spellings that mean it, for example\n"
+            "  role_aliases:\n    Staff-Other: [Staff-Oth]".format(where)
+        )
+    known = {str(r).strip() for r in priority}
+    parsed: Dict[str, Tuple[str, ...]] = {}
+    for canonical, spellings in value.items():
+        name = str(canonical).strip()
+        if name not in known:
+            raise ConfigError(
+                "Config value '{0}.{1}' is not one of the role_priority "
+                "entries ({2}). An alias renames a role you already accept; it "
+                "cannot add one.".format(where, canonical, ", ".join(sorted(known)) or "none")
+            )
+        others = tuple(
+            str(a).strip()
+            for a in _as_list(spellings, "{0}.{1}".format(where, canonical))
+            if str(a).strip()
+        )
+        if not others:
+            raise ConfigError(
+                "Config value '{0}.{1}' lists no alternative spellings.".format(
+                    where, canonical
+                )
+            )
+        parsed[name] = others
+    return parsed
+
+
 def _as_list(value: Any, where: str) -> List[str]:
     if value is None:
         return []
@@ -278,7 +399,8 @@ def _as_bool(value: Any, default: bool, where: str) -> bool:
 
 
 def _as_int(value: Any, default: int, where: str, minimum: int = 1) -> int:
-    if value is None:
+    # An empty value in YAML (`group_id: ''`) means "unset", not "invalid".
+    if value is None or (isinstance(value, str) and not value.strip()):
         return default
     try:
         number = int(value)
@@ -353,11 +475,38 @@ def _load_populations(
             raise ConfigError("Config value '{0}.params' must be a mapping.".format(where))
         _check_params(params, "{0}.params".format(where))
 
+        emma_role = str(body.get("emma_role") or "").strip()
+        role_priority = tuple(
+            r for r in _as_list(body.get("role_priority"), "{0}.role_priority".format(where))
+            if str(r).strip()
+        )
+        if emma_role and role_priority:
+            raise ConfigError(
+                "Config section '{0}' sets both 'emma_role' and 'role_priority'. "
+                "Use emma_role for a fixed label, or role_priority to pick one "
+                "role per record and filter out the rest -- not both.".format(where)
+            )
+
         populations.append(
             PopulationConfig(
                 name=str(name),
                 endpoint=endpoint,
                 scope=scope,
+                emma_role=emma_role,
+                role_field=str(body.get("role_field") or "roles").strip(),
+                role_priority=role_priority,
+                role_exclude=tuple(
+                    r for r in _as_list(
+                        body.get("role_exclude"), "{0}.role_exclude".format(where)
+                    ) if str(r).strip()
+                ),
+                role_aliases=_as_alias_map(
+                    body.get("role_aliases"), "{0}.role_aliases".format(where),
+                    role_priority,
+                ),
+                field_map=_as_field_map(
+                    body.get("field_map"), "{0}.field_map".format(where)
+                ),
                 params={str(k): v for k, v in params.items()},
                 page_size=_as_int(
                     body.get("page_size"), default_page_size,
@@ -444,21 +593,7 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
         ),
     )
 
-    field_map_raw = em_raw.get("field_map") or {}
-    if not isinstance(field_map_raw, dict):
-        raise ConfigError(
-            "Config value 'emma.field_map' must be a mapping of Veracross field "
-            "to Emma field shortcut_name."
-        )
-    field_map = {}
-    for vc_field, emma_field in field_map_raw.items():
-        if not str(emma_field or "").strip():
-            raise ConfigError(
-                "Config value 'emma.field_map.{0}' has no Emma field name.".format(
-                    vc_field
-                )
-            )
-        field_map[str(vc_field)] = str(emma_field).strip()
+    field_map = _as_field_map(em_raw.get("field_map"), "emma.field_map")
 
     emma = EmmaConfig(
         account_id=str(em_raw["account_id"]).strip(),
@@ -471,6 +606,10 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
         field_map=field_map,
         email_override=str(em_raw.get("email_override") or "").strip(),
         add_only=_as_bool(em_raw.get("add_only"), False, "emma.add_only"),
+        role_field=str(em_raw.get("role_field") or "").strip(),
+        import_batch_size=_as_int(
+            em_raw.get("import_batch_size"), 1000, "emma.import_batch_size"
+        ),
     )
 
     paths = PathsConfig(

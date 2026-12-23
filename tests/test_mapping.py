@@ -85,7 +85,8 @@ class DeduplicationTests(unittest.TestCase):
         report = build_members(records, FIELD_MAP)
         self.assertEqual(len(report.members), 1)
         self.assertEqual(report.members[0].fields["first_name"], "Ada")
-        self.assertEqual(report.duplicate_emails, [2])
+        # Entries carry the population that claimed the address first.
+        self.assertEqual([sid for sid, _owner in report.duplicate_emails], [2])
 
     def test_dedupe_is_case_insensitive(self):
         records = [student(1, email="Ada@THEHILL.org"), student(2, email="ada@thehill.org")]
@@ -149,3 +150,59 @@ class OverrideTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FieldMapMismatchTests(unittest.TestCase):
+    """A field_map pointing at names an endpoint does not use imports members
+    carrying nothing but their address. Sparse data and a broken map look
+    similar in the output, so the distinction is pinned here."""
+
+    MAP = {
+        "first_name": "first_name",
+        "last_name": "last_name",
+        "preferred_name": "preferred-name",
+        "email_1": "e-mail",
+    }
+
+    def test_wrong_field_names_leave_every_field_empty(self):
+        # Names present, but under keys the map does not know about.
+        records = [
+            {"person_pk": i, "email_1": "p%d@thehill.org" % i,
+             "fname": "A%d" % i, "lname": "B%d" % i}
+            for i in range(3)
+        ]
+        report = build_members(records, self.MAP, population="staff_faculty")
+        self.assertEqual(len(report.members), 3)
+        self.assertEqual(
+            report.never_populated(), ["first_name", "last_name", "preferred_name"]
+        )
+
+    def test_member_carries_only_the_email_echo(self):
+        record = {"person_pk": 1, "email_1": "aagnew@thehill.org", "fname": "Alice"}
+        report = build_members([record], self.MAP, population="staff_faculty")
+        self.assertEqual(
+            report.members[0].to_json()["fields"], {"e-mail": "aagnew@thehill.org"}
+        )
+
+    def test_sparse_field_is_not_flagged_when_some_records_have_it(self):
+        records = [
+            {"person_pk": 1, "email_1": "a@h.org", "first_name": "A",
+             "last_name": "B", "preferred_name": "Al"},
+            {"person_pk": 2, "email_1": "b@h.org", "first_name": "C",
+             "last_name": "D", "preferred_name": None},
+        ]
+        report = build_members(records, self.MAP, population="students")
+        self.assertEqual(report.never_populated(), [])
+
+    def test_field_empty_on_all_is_flagged_even_when_others_populate(self):
+        records = [
+            {"person_pk": i, "email_1": "p%d@h.org" % i, "first_name": "A",
+             "last_name": "B"}
+            for i in range(3)
+        ]
+        report = build_members(records, self.MAP, population="parents")
+        self.assertEqual(report.never_populated(), ["preferred_name"])
+
+    def test_no_members_means_nothing_to_flag(self):
+        report = build_members([], self.MAP, population="students")
+        self.assertEqual(report.never_populated(), [])

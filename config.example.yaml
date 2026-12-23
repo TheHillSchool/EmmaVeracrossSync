@@ -36,19 +36,87 @@ veracross:
   # /<school>/v3/. Set `enabled: false` to skip one without deleting it.
   populations:
 
+    # --- pushed to Emma -----------------------------------------------
+    # A population is pushed only if it carries a role rule: `emma_role` for a
+    # fixed label, or `role_priority` to pick one role per record and filter
+    # out everything else. Precedence when the same person appears in two
+    # endpoints is enforced in code, not by the order of these keys --
+    # employees always win over parents.
+    #
+    # Two optional modifiers go alongside `role_priority`:
+    #
+    #   role_aliases:  other Veracross spellings that mean a role you already
+    #                  accept. Needed for abbreviations -- normalizing handles
+    #                  "staff anc" vs "Staff-Anc", but not "Staff-Oth" vs
+    #                  "Staff-Other". See staff_faculty below.
+    #
+    #   role_exclude:  roles that disqualify a record outright, matched as
+    #                  SUBSTRINGS, e.g. [Prnt of] covers "Prnt of Alum" and
+    #                  "Prnt of Frmr Stud". It BEATS role_priority, so a record
+    #                  holding both an accepted role and an excluded one is
+    #                  dropped. That is rarely what you want -- see the note on
+    #                  parents below -- so reach for role_priority first and
+    #                  use role_exclude only when a role must veto a record no
+    #                  matter what else it holds.
+
     students:
       endpoint: students
       scope: students:list
       # role=1 is current students. Without it the endpoint is far broader.
       params:
         role: 1
+      # Every record here is a student, so no filtering is needed.
+      emma_role: Student
       enabled: true
 
     parents:
       endpoint: parents
       scope: parents:list
       params: {}
+      # The endpoint also returns parents of alumni and former students, who
+      # carry "Prnt of Alum" or "Prnt of Frmr Stud" instead of the plain
+      # "Parent" role. Requiring Parent is the whole filter: role_priority
+      # matches a role exactly (after case and punctuation are normalized), so
+      # a qualifier on its own never matches and those records are dropped.
+      #
+      # Deliberately NOT using role_exclude here. A current family that also
+      # has a graduated child carries BOTH "Parent" and a qualifier, and
+      # role_exclude beats role_priority -- which dropped ~130 current parents.
+      # Holding a qualifier is fine; holding Parent is what qualifies you.
+      role_field: roles
+      role_priority:
+        - Parent
       enabled: true
+
+    staff_faculty:
+      endpoint: staff_faculty
+      scope: staff_faculty:list
+      params: {}
+      # An employee can hold several of these at once, plus Parent. The first
+      # match wins, so this list is the retention priority. Parent is absent
+      # deliberately: an employee who is also a parent is pushed once under
+      # their employee role, and their row from the parents endpoint is
+      # dropped as a duplicate -- matched on person id as well as email, so it
+      # holds even when the two records carry different addresses.
+      role_field: roles
+      role_priority:
+        - Faculty
+        - Staff
+        - Coach
+        - Staff-Other
+        - Staff-Anc
+      # Veracross abbreviates this one: the API returns "Staff-Oth" where the
+      # role is called Staff-Other. Without the alias nobody matches it and
+      # employees holding only that role are dropped. The key must already be
+      # in role_priority -- an alias renames a role, it does not add one.
+      role_aliases:
+        Staff-Other:
+          - Staff-Oth
+      enabled: true
+
+    # --- read-only ------------------------------------------------------
+    # No role rule, so these are available to `fetch` and `discover` but are
+    # never pushed to Emma.
 
     # Account-wide: one row per person with flat home/mobile/business fields,
     # joined to the other populations on the person id. Deliberately NOT
@@ -86,8 +154,9 @@ emma:
   # Emma pages with start/end offsets and caps a page at 500.
   page_size: 500
 
-  # The group `push` writes into -- Emma's member_group_id, not the display
-  # name. 44554051 is the "Test Group" used to verify the pipeline.
+  # Group `push` adds members to -- Emma's member_group_id, not the display
+  # name. Leave empty (or 0) to add members to the account without a group and
+  # build segments on the Role field instead.
   group_id: ''
 
   # Emma keys members on email address: it is the primary key of the member
@@ -98,9 +167,27 @@ emma:
   # Veracross field -> Emma field shortcut_name. Emma's import addresses
   # fields by shortcut_name, not display_name or field_id, and `push`
   # verifies every name here exists in the account before sending anything.
+  # Shared by every pushed population; a population may override it with its
+  # own `field_map`. Keys are Veracross fields, values are Emma shortcut_name
+  # values -- what Emma's import addresses fields by, not display_name or
+  # field_id. `push` verifies each one exists in the account before sending
+  # anything, and lists the valid names if one does not.
   field_map:
     first_name: first_name
     last_name: last_name
+    # Emma derives shortcut_name from the display name, so "Preferred Name"
+    # and "E-mail" came out hyphenated while First/Last Name use underscores.
+    preferred_name: preferred-name
+    email_1: e-mail
+
+  # Emma field receiving the computed Role. Not a Veracross field -- it is
+  # derived from the population and its role_priority. Empty means Role is
+  # not written.
+  role_field: role
+
+  # Members per import request. Emma accepts large imports; splitting keeps a
+  # single oversized request from failing a whole run.
+  import_batch_size: 1000
 
   # SAFETY VALVE for testing against the live account. When set, every address
   # is rewritten through this pattern before it reaches Emma, so no real

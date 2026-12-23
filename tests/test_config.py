@@ -171,3 +171,55 @@ class DefaultTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+ALIAS_CONFIG = """
+veracross:
+  school_route: thehill
+  client_id: abc123
+  client_secret: secret123
+  populations:
+    staff_faculty:
+      endpoint: staff_faculty
+      scope: staff_faculty:list
+      role_field: roles
+      role_priority: [Faculty, Staff, Staff-Other]
+      role_aliases:
+        Staff-Other: [Staff-Oth]
+emma:
+  account_id: "1234567"
+  public_key: pub123
+  private_key: priv123
+"""
+
+
+class RoleAliasConfigTests(unittest.TestCase):
+    def population(self, text: str):
+        cfg = load_config(write(text))
+        return cfg.veracross.populations[0]
+
+    def test_aliases_are_parsed_and_applied(self):
+        pop = self.population(ALIAS_CONFIG)
+        self.assertEqual(pop.role_aliases, {"Staff-Other": ("Staff-Oth",)})
+        self.assertEqual(pop.role_for({"roles": "Staff-Oth"}), "Staff-Other")
+
+    def test_alias_for_an_unlisted_role_is_rejected(self):
+        # A typo here would silently match nobody -- the exact failure aliases
+        # exist to prevent -- so it has to be an error at load time.
+        text = ALIAS_CONFIG.replace("Staff-Other: [Staff-Oth]", "Staf-Other: [Staff-Oth]")
+        with self.assertRaises(ConfigError) as caught:
+            self.population(text)
+        self.assertIn("role_priority", str(caught.exception))
+
+    def test_empty_alias_list_is_rejected(self):
+        text = ALIAS_CONFIG.replace("Staff-Other: [Staff-Oth]", "Staff-Other: []")
+        with self.assertRaises(ConfigError):
+            self.population(text)
+
+    def test_alias_must_be_a_mapping(self):
+        text = ALIAS_CONFIG.replace(
+            "      role_aliases:\n        Staff-Other: [Staff-Oth]\n",
+            "      role_aliases: [Staff-Oth]\n",
+        )
+        with self.assertRaises(ConfigError):
+            self.population(text)
